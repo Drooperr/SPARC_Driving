@@ -1,0 +1,346 @@
+using UnityEngine;
+
+public class ArcadeCar : MonoBehaviour
+{
+    public enum ForwardAxis { ZPlus, ZMinus, XPlus, XMinus }
+    public enum DownforceSpace { GroundNormal, Gravity, BodyUp }
+    public enum RollAxis { X, Y, Z }
+
+    [Header("References")]
+    [SerializeField] Rigidbody rb;
+
+    [Header("Orientation")]
+    [SerializeField] ForwardAxis forwardAxis = ForwardAxis.ZPlus;
+
+    [Header("Drive")]
+    [SerializeField] float accel = 12000f;
+    [SerializeField] float reverseAccel = 6000f;
+    [SerializeField] float maxSpeed = 45f;        // m/s
+    [SerializeField] float turnRate = 2.2f;
+    [SerializeField] float drag = 0.02f;
+    [SerializeField] float angularDrag = 1.5f;
+    [SerializeField] float grip = 8f;
+    [SerializeField] bool flipSteerWhenReversing = true;
+    [SerializeField] float reverseDetectSpeed = 1.0f; // m/s deadzone
+    [SerializeField] bool useTractionLimit = true;
+    [SerializeField] float tireFrictionMu = 1.1f;     // 1.0�1.3 dry sport tire
+
+    // Downforce kept with Drive group (constant, input-independent)
+    [SerializeField] DownforceSpace downforceSpace = DownforceSpace.Gravity;
+    [Tooltip("Extra constant downward acceleration (m/s^2). ~9.81=earth-like; higher = stickier.")]
+    [SerializeField] float downforceAccel = 15f;
+
+    [Header("Turning Pivot")]
+    [Tooltip("Optional world-space pivot (e.g., an empty Transform at rear axle). If unset, yawPivotLocal is used.")]
+    [SerializeField] Transform yawPivotOverride;
+    [Tooltip("Local-space pivot offset (meters) used when no override is assigned. +Z = toward front, -Z = toward rear.")]
+    [SerializeField] Vector3 yawPivotLocal = Vector3.zero;
+
+    [Header("Wheel Visuals (optional)")]
+    [SerializeField] Transform wheelFL, wheelFR, wheelRL, wheelRR;
+    [SerializeField] float wheelRadius = 0.34f;                 // meters
+    [SerializeField] float maxVisualSteerAngle = 28f;           // deg, fronts only
+    [SerializeField] float visualSteerSmooth = 10f;             // steer visual smoothing
+    [SerializeField] RollAxis rollAxis = RollAxis.X;               // which local axis is the axle
+
+    [Header("Jump")]
+    [SerializeField] KeyCode jumpKey = KeyCode.Space;
+    [SerializeField] float jumpVelocity = 7.5f; // m/s instant
+    [SerializeField] float jumpCooldown = 0.25f;
+    [SerializeField] float coyoteTime = 0.12f;
+    [SerializeField] float jumpBuffer = 0.12f;
+    [SerializeField] float groundProbeRadius = 0.5f;
+    [SerializeField] float groundProbeDistance = 0.8f;
+    [SerializeField] LayerMask groundMask = ~0;
+
+    [Header("Blast / Unstuck")]
+    [SerializeField] KeyCode blastKey = KeyCode.E;
+    [SerializeField] float blastMinSpeed = 18f;   // m/s
+    [SerializeField] float blastMaxSpeed = 28f;   // m/s
+    [SerializeField] float blastUpwardBoost = 5f; // vertical add
+    [SerializeField] float blastCooldown = 1.6f;  // seconds
+    [SerializeField] bool requireGroundedForBlast = false;
+    [SerializeField] bool onlyWhenSlow = true;
+    [SerializeField] float slowSpeedThreshold = 2f; // m/s
+    [SerializeField] float spinKick = 2f;         // angular kick
+
+    [Header("Reset / Respawn")]
+    [SerializeField] KeyCode resetKey = KeyCode.R;
+    [SerializeField] float resetYOffset = 0.5f;   // lift to avoid clipping
+    [SerializeField] bool resetRotation = true;  // return to start rot
+    [SerializeField] bool clearVelocity = true;  // zero speed & spin
+
+    // runtime
+    float inputV, inputH;
+    bool isGrounded;
+    Vector3 groundNormal = Vector3.up;
+    float coyoteTimer, jumpBufferTimer, jumpCDTimer;
+
+    float blastBufferTimer, blastCDTimer;
+
+    Vector3 spawnPos;
+    Quaternion spawnRot;
+    float resetBufferTimer;
+
+    // wheel visual state
+    Quaternion baseFL, baseFR, baseRL, baseRR;
+    float visualSteer;   // smoothed visual steer angle (deg)
+    float rollAngle;     // accumulated roll angle (deg)
+
+    void Reset() { rb = GetComponent<Rigidbody>(); }
+
+    void Awake()
+    {
+        if (!rb) rb = GetComponent<Rigidbody>();
+        rb.linearDamping = drag;                 // <-- correct API
+        rb.angularDamping = angularDrag;   // <-- correct API
+        rb.centerOfMass += new Vector3(0, -0.4f, 0);
+    }
+
+    void Start()
+    {
+        spawnPos = transform.position;
+        spawnRot = transform.rotation;
+
+        // cache base local rotations so steer/roll are additive
+        if (wheelFL) baseFL = wheelFL.localRotation;
+        if (wheelFR) baseFR = wheelFR.localRotation;
+        if (wheelRL) baseRL = wheelRL.localRotation;
+        if (wheelRR) baseRR = wheelRR.localRotation;
+    }
+
+    void Update()
+    {
+        inputV = Input.GetAxisRaw("Vertical");
+        inputH = Input.GetAxisRaw("Horizontal");
+
+        if (Input.GetKeyDown(jumpKey)) jumpBufferTimer = jumpBuffer;
+        if (Input.GetKeyDown(blastKey)) blastBufferTimer = 0.15f;
+        if (Input.GetKeyDown(resetKey)) resetBufferTimer = 0.02f;
+
+        if (jumpBufferTimer > 0f) jumpBufferTimer -= Time.deltaTime;
+        if (jumpCDTimer > 0f) jumpCDTimer -= Time.deltaTime;
+        if (blastBufferTimer > 0f) blastBufferTimer -= Time.deltaTime;
+        if (blastCDTimer > 0f) blastCDTimer -= Time.deltaTime;
+    }
+
+    void FixedUpdate()
+    {
+        GroundCheck();
+
+        if (isGrounded) coyoteTimer = coyoteTime;
+        else if (coyoteTimer > 0f) coyoteTimer -= Time.fixedDeltaTime;
+
+        Vector3 fwd = DriveForward();
+        Vector3 v = rb.linearVelocity;           // <-- correct API
+        float speed = v.magnitude;
+
+        // -------- drive --------
+        float thrust = (inputV >= 0 ? accel : reverseAccel) * inputV;
+        if (speed < maxSpeed || Vector3.Dot(v, fwd) < 0f)
+            rb.AddForce(fwd * thrust * Time.fixedDeltaTime, ForceMode.Force);
+
+        // -------- steer (around custom pivot) --------
+        float steerFactor = Mathf.InverseLerp(0f, 12f, speed);
+        float steerStrength = steerFactor * turnRate;
+
+        Vector3 velPlanar = Vector3.ProjectOnPlane(v, Vector3.up);
+        float signed = Vector3.Dot(velPlanar, fwd); // >0 forward, <0 backward
+        float dir = (flipSteerWhenReversing && signed < -reverseDetectSpeed) ? -1f : 1f;
+
+        float bodyYawDelta = inputH * steerStrength * dir; // degrees this step
+        if (Mathf.Abs(bodyYawDelta) > 0.0001f)
+        {
+            Quaternion delta = Quaternion.AngleAxis(bodyYawDelta, Vector3.up);
+
+            // pick pivot: world override or local offset
+            Vector3 pivotWorld = yawPivotOverride
+                                 ? yawPivotOverride.position
+                                 : transform.TransformPoint(yawPivotLocal);
+
+            Vector3 newPos = pivotWorld + delta * (rb.position - pivotWorld);
+            rb.MovePosition(newPos);
+            rb.MoveRotation(delta * rb.rotation);
+        }
+
+        // -------- constant downforce (independent) --------
+        ApplyDownforceConstant();    // <-- call the class-level method
+
+        // -------- lateral grip (with optional traction cap) --------
+        Vector3 lateral = velPlanar - fwd * Vector3.Dot(velPlanar, fwd);
+        Vector3 latForce = -lateral * grip;
+
+        if (useTractionLimit)
+        {
+            // approximate normal force from gravity + your extra downforce
+            float normalAccel = Physics.gravity.magnitude + Mathf.Max(0f, downforceAccel);
+            float maxLat = tireFrictionMu * rb.mass * normalAccel;
+            float mag = latForce.magnitude;
+            if (mag > maxLat) latForce *= (maxLat / mag);
+        }
+        rb.AddForce(latForce, ForceMode.Force);
+
+        // -------- jump --------
+        if (jumpBufferTimer > 0f && coyoteTimer > 0f && jumpCDTimer <= 0f)
+        {
+            Vector3 n = isGrounded ? groundNormal : Vector3.up;
+            float along = Vector3.Dot(rb.linearVelocity, n);
+            if (along < 0f) rb.linearVelocity -= n * along; // cancel downward
+            rb.AddForce(n * jumpVelocity, ForceMode.VelocityChange);
+            jumpBufferTimer = 0f; coyoteTimer = 0f; jumpCDTimer = jumpCooldown;
+        }
+
+        // -------- blast --------
+        bool canBlast = blastCDTimer <= 0f
+                        && (requireGroundedForBlast ? isGrounded : true)
+                        && (onlyWhenSlow ? speed <= slowSpeedThreshold : true);
+        if (blastBufferTimer > 0f && canBlast)
+        {
+            DoBlast();
+            blastBufferTimer = 0f; blastCDTimer = blastCooldown;
+        }
+
+        // -------- wheel visuals (front steer only) --------
+        UpdateWheelVisuals(steerFactor, signed);
+
+        // -------- respawn --------
+        if (resetBufferTimer > 0f)
+        {
+            DoRespawn();
+            resetBufferTimer = 0f;
+        }
+    }
+
+    // --- helpers ---
+
+    void ApplyDownforceConstant()
+    {
+        Vector3 downDir;
+        switch (downforceSpace)
+        {
+            case DownforceSpace.GroundNormal:
+                downDir = isGrounded ? -groundNormal : Physics.gravity.normalized; // gravity is already downward
+                break;
+            case DownforceSpace.Gravity:
+                downDir = Physics.gravity.normalized; // downward
+                break;
+            default: // BodyUp
+                downDir = -transform.up;
+                break;
+        }
+        rb.AddForce(downDir * downforceAccel, ForceMode.Acceleration);
+    }
+
+    void UpdateWheelVisuals(float steerFactor, float signedForwardSpeed)
+    {
+        // 1) visual steer: only fronts
+        float sign = Mathf.Sign(Mathf.Max(Mathf.Abs(signedForwardSpeed), 0.0001f));
+        float targetVisualSteer = inputH * maxVisualSteerAngle * steerFactor * sign;
+        visualSteer = Mathf.MoveTowards(visualSteer, targetVisualSteer, visualSteerSmooth * Time.fixedDeltaTime);
+
+        // 2) roll from signed planar speed
+        float wheelOmegaDegPerSec = (signedForwardSpeed / Mathf.Max(wheelRadius, 0.001f)) * Mathf.Rad2Deg;
+        rollAngle += wheelOmegaDegPerSec * Time.fixedDeltaTime;
+
+        // compose rotations: steer (yaw) THEN roll around local axle
+        Quaternion steerQ = Quaternion.AngleAxis(visualSteer, Vector3.up);
+        Vector3 axle = (rollAxis == RollAxis.X) ? Vector3.right : (rollAxis == RollAxis.Y ? Vector3.up : Vector3.forward);
+        Quaternion rollQ = Quaternion.AngleAxis(rollAngle, axle);
+
+        if (wheelFL) wheelFL.localRotation = baseFL * steerQ * rollQ;
+        if (wheelFR) wheelFR.localRotation = baseFR * steerQ * rollQ;
+        if (wheelRL) wheelRL.localRotation = baseRL * rollQ;  // rear = no steer
+        if (wheelRR) wheelRR.localRotation = baseRR * rollQ;  // rear = no steer
+    }
+
+    void DoRespawn()
+    {
+        Vector3 pos = spawnPos + Vector3.up * resetYOffset;
+        rb.position = pos;
+        if (resetRotation) rb.rotation = spawnRot;
+
+        if (clearVelocity)
+        {
+            rb.linearVelocity = Vector3.zero;          // <-- correct API
+            rb.angularVelocity = Vector3.zero;
+            rb.Sleep();
+        }
+        Physics.SyncTransforms();
+    }
+
+    void DoBlast()
+    {
+        Vector2 h = Random.insideUnitCircle.normalized; if (h == Vector2.zero) h = Vector2.right;
+        Vector3 dir = new Vector3(h.x, 0f, h.y).normalized;
+        Vector3 up = isGrounded ? groundNormal : Vector3.up;
+
+        float targetSpeed = Random.Range(blastMinSpeed, blastMaxSpeed);
+        Vector3 desiredVelocity = dir * targetSpeed + up * blastUpwardBoost;
+
+        Vector3 deltaV = desiredVelocity - rb.linearVelocity;   // <-- correct API
+        rb.AddForce(deltaV, ForceMode.VelocityChange);
+
+        Vector3 randomSpin = Random.onUnitSphere * spinKick;
+        rb.AddTorque(randomSpin, ForceMode.VelocityChange);
+    }
+
+    void GroundCheck()
+    {
+        Vector3 origin = transform.position + Vector3.up * 0.1f;
+        float dist = groundProbeDistance + 0.1f;
+
+        var hits = Physics.SphereCastAll(origin, groundProbeRadius, Vector3.down, dist, groundMask, QueryTriggerInteraction.Ignore);
+        isGrounded = false;
+        groundNormal = Vector3.up;
+        float closest = Mathf.Infinity;
+
+        for (int i = 0; i < hits.Length; i++)
+        {
+            var h = hits[i];
+            if (h.rigidbody == rb) continue;
+            if (h.distance < closest)
+            {
+                closest = h.distance;
+                isGrounded = true;
+                groundNormal = h.normal;
+            }
+        }
+    }
+
+    Vector3 DriveForward()
+    {
+        switch (forwardAxis)
+        {
+            case ForwardAxis.ZPlus: return transform.forward;
+            case ForwardAxis.ZMinus: return -transform.forward;
+            case ForwardAxis.XPlus: return transform.right;
+            case ForwardAxis.XMinus: return -transform.right;
+        }
+        return transform.forward;
+    }
+
+#if UNITY_EDITOR
+    [ContextMenu("Save Current As Spawn")]
+    void SaveSpawnHere()
+    {
+        spawnPos = transform.position;
+        spawnRot = transform.rotation;
+    }
+
+    void OnDrawGizmosSelected()
+    {
+        Gizmos.color = Color.yellow;
+        Vector3 origin = transform.position + Vector3.up * 0.1f;
+        Gizmos.DrawWireSphere(origin + Vector3.down * groundProbeDistance, groundProbeRadius);
+
+        Gizmos.color = Color.cyan;
+        Gizmos.DrawWireSphere(spawnPos + Vector3.up * 0.1f, 0.3f);
+
+        // Draw pivot gizmo
+        Gizmos.color = Color.magenta;
+        Vector3 pivotWorld = yawPivotOverride ? yawPivotOverride.position
+                                              : transform.TransformPoint(yawPivotLocal);
+        Gizmos.DrawSphere(pivotWorld, 0.15f);
+    }
+#endif
+}
